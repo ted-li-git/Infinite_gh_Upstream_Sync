@@ -51,10 +51,11 @@ jobs:
         run: |
           set -euo pipefail
           v="${{ steps.ver.outputs.tag }}"
-          if ! git diff --quiet; then
+          # 只 stage 版本号回写的两个脚本，README 等其他改动留给手动 push
+          git add InfiniteGithubUpstreamSync.ps1 InfiniteGithubUpstreamSync-GUI.ps1
+          if ! git diff --cached --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -A
             git commit -m "chore: bump version to ${v} [skip ci]"
             git push origin HEAD:main
           fi
