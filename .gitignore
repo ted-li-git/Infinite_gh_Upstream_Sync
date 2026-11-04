@@ -1,0 +1,11 @@
+# 运行时文件（本地专属，不进版本库）
+sync-upstream.config.json
+sync-upstream.log
+InfiniteGithubUpstreamSync-error.log
+InfiniteGithubUpstreamSync-hidden.vbs
+.sync-backup/
+archive/
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
