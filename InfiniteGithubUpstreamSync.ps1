@@ -50,7 +50,7 @@ $IconPath   = Join-Path $Root 'InfiniteGithubUpstreamSync.ico'
 $RunKey     = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RunValue   = 'InfiniteGithubUpstreamSync'
 $MutexName  = 'Local\InfiniteGithubUpstreamSync'
-$DefaultRepo = 'https://github.com/JOHNNY-beep456/HungerCat_MineCraft_Launcher.git'
+$DefaultRepo = 'https://github.com/ted-li-git/Infinite_gh_Upstream_Sync'
 
 # 本工具自身的版本号：发布新版时改这里（GUI/托盘「检测更新」会与 GitHub 上的 tag 对比）
 $ToolVersion = '1.0.3'
