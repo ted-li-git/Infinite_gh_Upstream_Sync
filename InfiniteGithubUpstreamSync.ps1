@@ -1007,6 +1007,13 @@ function Show-Tip([string]$msg) {
     $notify.ShowBalloonTip(4000)
 }
 
+# Win10/11 上气泡走系统通知通道，系统通知关掉时 ShowBalloonTip 完全静默（ToastEnabled=0）。
+# 用户主动点击的菜单项必须给出确定反馈，所以改用对话框，不依赖系统通知设置。
+function Show-Dialog([string]$msg) {
+    [void][System.Windows.Forms.MessageBox]::Show($msg, 'InfiniteGithubUpstreamSync',
+        [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+}
+
 # 跑一次 -PreviewJson，拿到本次将产生多少改动（供"同步前确认"使用）
 function Get-SyncPreview {
     $tmp = Join-Path $env:TEMP ('ifghus-preview-' + [guid]::NewGuid().ToString('N') + '.json')
@@ -1081,8 +1088,8 @@ $itemStatus.add_Click({
         Invoke-MenuAction {
             $last = '尚未运行'
             if (Test-Path -LiteralPath $LogFile) { $last = (Get-Content -LiteralPath $LogFile -Tail 1) }
-            Show-Tip ("仓库：" + $script:RepoUrl + "`n间隔：" + $Interval + " 分钟`n下次：" +
-                $script:nextRun.ToString('MM-dd HH:mm') + "`n最近：" + $last)
+            $txt = "仓库：$($script:RepoUrl)`r`n间隔：$Interval 分钟`r`n下次：$($script:nextRun.ToString('MM-dd HH:mm'))`r`n最近：$last"
+            Show-Dialog $txt
         } '查看状态'
     })
 
@@ -1103,7 +1110,7 @@ $itemCheck.add_Click({
             if ($t.Error) { $txt += "`n工具：未配置更新源" }
             elseif ($t.HasNew) { $txt += "`n工具：发现新版 $($t.Latest)"; Write-TrayError ('发现工具新版: ' + $t.Latest + ' ' + $t.Url) }
             else { $txt += "`n工具：已是最新" }
-            Show-Tip $txt
+            Show-Dialog $txt
         } '检测更新'
     })
 
