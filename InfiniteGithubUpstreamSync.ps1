@@ -948,7 +948,46 @@ function New-StateIcon([System.Drawing.Icon]$Base, [System.Drawing.Color]$Color)
 }
 
 $baseIcon = $null
-try { $baseIcon = New-Object System.Drawing.Icon($IconPath) } catch { $baseIcon = [System.Drawing.SystemIcons]::Application }
+# 取 ico 里最大的一帧解码后高质量缩放到托盘尺寸。
+# 不能直接 New-Object Icon($path,16,16)：本工具 ico 的帧是 PNG 压缩的，
+# .NET 会把小尺寸帧解成噪点；默认构造又只取 32x32 再由系统缩小 → 托盘里发虚。
+function New-IconBitmap([string]$Path, [int]$Size) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $count = [BitConverter]::ToUInt16($bytes, 4)
+    $bestOff = -1; $bestLen = 0; $bestArea = -1
+    for ($i = 0; $i -lt $count; $i++) {
+        $o = 6 + $i * 16
+        $w = [int]$bytes[$o]; if ($w -eq 0) { $w = 256 }
+        $h = [int]$bytes[$o + 1]; if ($h -eq 0) { $h = 256 }
+        $len = [int][BitConverter]::ToUInt32($bytes, $o + 8)
+        $off = [int][BitConverter]::ToUInt32($bytes, $o + 12)
+        if ($w * $h -gt $bestArea) { $bestArea = $w * $h; $bestOff = $off; $bestLen = $len }
+    }
+    if ($bestOff -lt 0) { throw 'ico 里没有可用帧' }
+    $chunk = New-Object byte[] $bestLen
+    [Array]::Copy($bytes, $bestOff, $chunk, 0, $bestLen)
+    $ms = New-Object IO.MemoryStream(, $chunk)
+    $src = [System.Drawing.Image]::FromStream($ms)
+    $bmp = New-Object System.Drawing.Bitmap($Size, $Size)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $g.DrawImage($src, 0, 0, $Size, $Size)
+    $g.Dispose(); $src.Dispose(); $ms.Dispose()
+    return $bmp
+}
+$script:iconKeepAlive = @()
+$iconSize = [System.Windows.Forms.SystemInformation]::SmallIconSize
+if ($iconSize.Width -lt 16) { $iconSize = New-Object System.Drawing.Size(16, 16) }
+try {
+    $baseBmp = New-IconBitmap $IconPath $iconSize.Width
+    $script:iconKeepAlive += $baseBmp          # 保留位图，避免 HICON 失效
+    $baseIcon = [System.Drawing.Icon]::FromHandle($baseBmp.GetHicon())
+} catch {
+    try { $baseIcon = New-Object System.Drawing.Icon($IconPath) } catch { $baseIcon = [System.Drawing.SystemIcons]::Application }
+}
 $iconIdle = $baseIcon
 $iconBusy = New-StateIcon $baseIcon ([System.Drawing.Color]::FromArgb(255, 200, 160, 30))
 $iconOk   = New-StateIcon $baseIcon ([System.Drawing.Color]::FromArgb(255, 40, 170, 90))
