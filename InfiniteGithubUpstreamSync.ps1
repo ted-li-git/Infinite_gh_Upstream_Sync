@@ -18,7 +18,18 @@
     -Status            查看运行状态 / 自启状态
     -CheckUpdate       只检测更新：上游是否有新提交 + 本工具是否有新版本
     -Update            检查并更新本工具到最新版（下载 → 校验 → 备份 → 替换 → 重启托盘）
+    -PreviewJson       同步预演，只输出一行 JSON 统计（供托盘做"同步前确认"）
     -RepoUrl / -IntervalMinutes   临时覆盖配置（不写入配置文件）
+
+  高级配置写在 sync-upstream.config.json（GUI 里也能改常用的几项）：
+    Token             私有仓库的 GitHub PAT；公开仓库留空
+    Proxy             给 git 用的代理，如 http://127.0.0.1:7890
+    Mirror            clone 用的镜像前缀，如 https://ghproxy.net/
+    Branch            要同步的分支；留空则用仓库默认分支
+    IncludePaths      只同步这些子路径（数组）；留空则同步全部
+    MaxFileSizeMB     跳过超过该体积（MB）的文件；0 表示不限制
+    MirrorMode        true 时把上游已删除的文件也从本地删除（默认 false）
+    ConfirmBeforeSync true 时托盘同步前先弹确认框（默认 false）
 
   图形界面在独立文件 InfiniteGithubUpstreamSync-GUI.ps1（与本脚本同目录）；
   菜单选 8 或托盘右键即可打开，无 PowerShell 黑窗。
@@ -38,7 +49,8 @@ param(
     [switch]$Status,
     [switch]$Exit,
     [switch]$CheckUpdate,
-    [switch]$Update
+    [switch]$Update,
+    [switch]$PreviewJson
 )
 
 $Root       = $PSScriptRoot
@@ -52,8 +64,13 @@ $RunValue   = 'InfiniteGithubUpstreamSync'
 $MutexName  = 'Local\InfiniteGithubUpstreamSync'
 $DefaultRepo = 'https://github.com/ted-li-git/Infinite_gh_Upstream_Sync'
 
+# -PreviewJson 模式下只往 stdout 输出 JSON，不刷日志，避免污染解析
+$script:QuietLog = $false
+# 高级同步选项（Token/Proxy/Mirror/Branch 等），由 Get-SyncOptions 填充
+$script:SyncOpt = $null
+
 # 本工具自身的版本号：发布新版时改这里（GUI/托盘「检测更新」会与 GitHub 上的 tag 对比）
-$ToolVersion = '1.0.6'
+$ToolVersion = '1.0.7'
 
 # 本工具的更新源（内置固定，不开放给用户修改；更换发布仓库只需改这一行）
 $ToolRepo = 'https://github.com/ted-li-git/Infinite_gh_Upstream_Sync'
@@ -95,11 +112,63 @@ function Get-Excludes {
     return @()
 }
 
-# 统一写配置：保留已有 Excludes，除非显式传入
+# 统一写配置：先把配置文件里已有的字段全部读出来再合并写回，
+# 这样 Token/Proxy/Branch 等高级字段不会被"只写三个字段"的老逻辑冲掉
 function Save-Config([string[]]$Excludes) {
-    if ($null -eq $Excludes) { $Excludes = Get-Excludes }
-    @{ RepoUrl = $script:RepoUrl; IntervalMinutes = $script:IntervalMinutes; Excludes = @($Excludes) } |
-        ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
+    $merged = @{}
+    $old = Read-Config
+    if ($old) {
+        foreach ($p in $old.PSObject.Properties) { $merged[$p.Name] = $p.Value }
+    }
+    $merged['RepoUrl'] = $script:RepoUrl
+    $merged['IntervalMinutes'] = $script:IntervalMinutes
+    if ($null -ne $Excludes) { $merged['Excludes'] = @($Excludes) }
+    elseif (-not $merged.ContainsKey('Excludes')) { $merged['Excludes'] = @() }
+    $merged | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
+}
+
+# 读取高级同步选项；配置文件里没写的项一律取安全默认值
+function Get-SyncOptions {
+    $o = [ordered]@{
+        Token = ''; Proxy = ''; Mirror = ''; Branch = ''
+        Include = @(); MaxFileSizeMB = 0; MirrorMode = $false; ConfirmBeforeSync = $false
+    }
+    $c = Read-Config
+    if ($c) {
+        if ($c.PSObject.Properties['Token'] -and $c.Token) { $o.Token = ([string]$c.Token).Trim() }
+        if ($c.PSObject.Properties['Proxy'] -and $c.Proxy) { $o.Proxy = ([string]$c.Proxy).Trim() }
+        if ($c.PSObject.Properties['Mirror'] -and $c.Mirror) {
+            $m = ([string]$c.Mirror).Trim()
+            if ($m) { $o.Mirror = $m.TrimEnd('/') + '/' }
+        }
+        if ($c.PSObject.Properties['Branch'] -and $c.Branch) { $o.Branch = ([string]$c.Branch).Trim() }
+        if ($c.PSObject.Properties['IncludePaths'] -and $c.IncludePaths) {
+            $o.Include = @($c.IncludePaths | ForEach-Object { ([string]$_).Replace('\', '/').Trim('/') } | Where-Object { $_ -ne '' })
+        }
+        if ($c.PSObject.Properties['MaxFileSizeMB'] -and $c.MaxFileSizeMB) { $o.MaxFileSizeMB = [int]$c.MaxFileSizeMB }
+        if ($c.PSObject.Properties['MirrorMode']) { $o.MirrorMode = [bool]$c.MirrorMode }
+        if ($c.PSObject.Properties['ConfirmBeforeSync']) { $o.ConfirmBeforeSync = [bool]$c.ConfirmBeforeSync }
+    }
+    return $o
+}
+
+# 统一的 git 调用入口：自动附加代理与 Token。
+# Token 通过 -c http.<url>.extraheader 临时注入，既不写进 remote 地址，也不会落到磁盘。
+function Invoke-Git {
+    param([string[]]$GitArgs, [string]$WorkDir)
+    $pre = @()
+    $o = $script:SyncOpt
+    if ($o) {
+        if ($o.Proxy) { $pre += @('-c', "http.proxy=$($o.Proxy)", '-c', "https.proxy=$($o.Proxy)") }
+        if ($o.Token) {
+            $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$($o.Token)"))
+            $pre += @('-c', "http.https://github.com/.extraheader=AUTHORIZATION: basic $b64")
+        }
+    }
+    $all = @($pre)
+    if ($WorkDir) { $all += @('-C', $WorkDir) }
+    $all += $GitArgs
+    & git @all
 }
 
 # 判断相对路径是否命中排除规则：
@@ -165,13 +234,34 @@ function Set-RepoHash {
             [System.Text.Encoding]::UTF8.GetBytes($script:RepoUrl))).Replace('-', '').Substring(0, 8)
 }
 
+# 缓存放在 LOCALAPPDATA：TEMP 会被清理软件清空，导致每次都要重新 clone 整个仓库
+function Get-CacheDir([string]$RepoHash) {
+    $base = Join-Path $env:LOCALAPPDATA 'InfiniteGithubUpstreamSync\cache'
+    if (-not (Test-Path -LiteralPath $base)) { New-Item -ItemType Directory -Path $base -Force | Out-Null }
+    $dir = Join-Path $base ('upstream-' + $RepoHash)
+    # 从旧版 TEMP 位置迁移一次，避免升级后重新 clone
+    if (-not (Test-Path -LiteralPath (Join-Path $dir '.git'))) {
+        $legacy = Join-Path $env:TEMP ('HungerCat-upstream-cache-' + $RepoHash)
+        if (Test-Path -LiteralPath (Join-Path $legacy '.git')) {
+            try { Move-Item -LiteralPath $legacy -Destination $dir -Force } catch {}
+        }
+    }
+    return $dir
+}
+
 # ============================================================================
 # 同步内核
 # ============================================================================
 function Write-Log([string]$msg, [string]$color = 'Gray') {
     $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg
-    Write-Host $line -ForegroundColor $color
-    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+    if (-not $script:QuietLog) { Write-Host $line -ForegroundColor $color }
+    try {
+        # 超过 1MB 就轮转一份（sync-upstream.log.1），避免日志无限膨胀
+        if ((Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -gt 1MB) {
+            Move-Item -LiteralPath $LogFile -Destination ($LogFile + '.1') -Force
+        }
+        Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+    } catch {}
 }
 
 # 托盘是隐藏运行的，出错时没有控制台可见，单独记一份错误日志便于排查
@@ -183,46 +273,107 @@ function Write-TrayError([string]$msg) {
 }
 
 function Update-UpstreamCache {
-    $CacheDir = Join-Path $env:TEMP ('HungerCat-upstream-cache-' + $script:RepoHash)
+    $o = $script:SyncOpt
+    $CacheDir = Get-CacheDir $script:RepoHash
+    # marker 放进 .git 内部，避免它被同步扫描当成上游文件复制到本地目录
+    $marker = Join-Path $CacheDir '.git\ifghus-mirror'
     $ok = $false
+
     if (Test-Path -LiteralPath (Join-Path $CacheDir '.git')) {
-        git -C $CacheDir fetch origin --quiet 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            git -C $CacheDir pull --ff-only --quiet 2>$null
-            if ($LASTEXITCODE -eq 0) { $ok = $true }
+        # 镜像前缀改了：缓存里的 remote 还是旧地址，删掉重建才能生效
+        $stored = ''
+        if (Test-Path -LiteralPath $marker) {
+            $stored = [string](Get-Content -LiteralPath $marker -Raw -ErrorAction SilentlyContinue)
+            $stored = $stored.Trim()
+        }
+        if ($o.Mirror -ne '' -and $stored -ne $o.Mirror) {
+            Write-Log '检测到镜像源变更，正在重建缓存...' 'Yellow'
+            Remove-Item -LiteralPath $CacheDir -Recurse -Force -ErrorAction SilentlyContinue
+        } else {
+            Invoke-Git @('fetch', 'origin', '--quiet') $CacheDir 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $pullArgs = @('pull', '--ff-only', '--quiet')
+                if ($o.Branch) { $pullArgs += @('origin', $o.Branch) }
+                Invoke-Git $pullArgs $CacheDir 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0) { $ok = $true }
+            }
         }
     }
     if (-not $ok) {
-        if (Test-Path -LiteralPath $CacheDir) { Remove-Item -LiteralPath $CacheDir -Recurse -Force }
+        if (Test-Path -LiteralPath $CacheDir) { Remove-Item -LiteralPath $CacheDir -Recurse -Force -ErrorAction SilentlyContinue }
         Write-Log '正在从 GitHub 克隆最新代码到缓存...' 'Cyan'
-        git clone --depth 1 $RepoUrl $CacheDir --quiet
-        if ($LASTEXITCODE -ne 0) { throw 'git clone 失败，请检查网络连接或仓库地址' }
+        $cloneUrl = $RepoUrl
+        if ($o.Mirror) { $cloneUrl = $o.Mirror + $RepoUrl }
+        $cloneArgs = @('clone', '--depth', '1', '--quiet')
+        if ($o.Branch) { $cloneArgs += @('--branch', $o.Branch) }
+        $cloneArgs += @($cloneUrl, $CacheDir)
+        Invoke-Git $cloneArgs 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            if ($o.Branch) { throw "git clone 失败：分支 '$($o.Branch)' 可能不存在，或网络/代理无法访问 GitHub" }
+            throw 'git clone 失败，请检查网络连接或仓库地址'
+        }
+        try { Set-Content -LiteralPath $marker -Value $o.Mirror -Encoding UTF8 } catch {}
     }
     $script:CacheDir = (Get-Item -LiteralPath $CacheDir).FullName
 }
 
 function Invoke-Sync {
+    $o = $script:SyncOpt
+    # PreviewJson 与 DryRun 一样只预演、绝不落盘
+    $script:PreviewMode = [bool]$DryRun -or [bool]$PreviewJson
     Update-UpstreamCache
 
     $srcLen    = $script:CacheDir.TrimEnd('\').Length
     $gitDir    = (Join-Path $script:CacheDir '.git') + '\'
-    $stats     = @{ Overwrite = 0; New = 0; Same = 0; Skipped = 0 }
-    $backupDir = $null
+    $stats     = @{ Overwrite = 0; New = 0; Same = 0; Skipped = 0; Oversize = 0; Deleted = 0 }
+    $script:backupDir = $null
+    $manifestPath = Join-Path $Root '.ifghus-manifest.json'
+    $currentManifest = New-Object System.Collections.Generic.List[string]
+
+    $maxBytes = 0
+    if ($o.MaxFileSizeMB -gt 0) { $maxBytes = [long]$o.MaxFileSizeMB * 1MB }
+
+    # 覆盖和删除共用同一个时间戳备份目录
+    $ensureBackup = {
+        if (-not $script:backupDir -and -not $DryRun) {
+            $script:backupDir = Join-Path $BackupRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
+        }
+        return $script:backupDir
+    }
 
     Get-ChildItem -LiteralPath $script:CacheDir -Recurse -File -Force | Where-Object {
         -not $_.FullName.StartsWith($gitDir, [StringComparison]::OrdinalIgnoreCase)
     } | ForEach-Object {
         $rel = $_.FullName.Substring($srcLen + 1)
+        $relSlash = $rel.Replace('\', '/')
+        $currentManifest.Add($relSlash)
 
         # 命中排除规则的上游文件：不覆盖、不新增，原样保留本地文件
         if (Test-Excluded $rel) { $stats.Skipped++; return }
+
+        # 配置了 IncludePaths 时只同步命中的子路径
+        if ($o.Include.Count -gt 0) {
+            $hit = $false
+            foreach ($inc in $o.Include) {
+                if ($relSlash -eq $inc -or $relSlash.StartsWith($inc + '/', [StringComparison]::OrdinalIgnoreCase)) { $hit = $true; break }
+            }
+            if (-not $hit) { $stats.Skipped++; return }
+        }
+
+        # 超过体积上限的文件直接跳过，避免把大文件拉下来
+        if ($maxBytes -gt 0 -and $_.Length -gt $maxBytes) {
+            $stats.Oversize++
+            Write-Log "跳过(超出体积上限): $rel" 'DarkYellow'
+            return
+        }
 
         $dst = Join-Path $Root $rel
 
         if (Test-Path -LiteralPath $dst) {
             $dstItem = Get-Item -LiteralPath $dst -Force
             $same = ($_.Length -eq $dstItem.Length)
-            if ($same) {
+            # 大小相同且修改时间也相同，就直接认定内容一致，省掉两次 SHA1 计算
+            if ($same -and $_.LastWriteTimeUtc -ne $dstItem.LastWriteTimeUtc) {
                 $h1 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA1).Hash
                 $h2 = (Get-FileHash -LiteralPath $dst -Algorithm SHA1).Hash
                 $same = ($h1 -eq $h2)
@@ -232,9 +383,9 @@ function Invoke-Sync {
             } else {
                 $stats.Overwrite++
                 Write-Log "覆盖: $rel" 'Yellow'
-                if (-not $DryRun) {
-                    if (-not $backupDir) { $backupDir = Join-Path $BackupRoot (Get-Date -Format 'yyyyMMdd-HHmmss') }
-                    $bk = Join-Path $backupDir $rel
+                if (-not $script:PreviewMode) {
+                    $bd = & $ensureBackup
+                    $bk = Join-Path $bd $rel
                     New-Item -ItemType Directory -Path (Split-Path $bk -Parent) -Force | Out-Null
                     Copy-Item -LiteralPath $dst -Destination $bk -Force
                     Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
@@ -243,30 +394,76 @@ function Invoke-Sync {
         } else {
             $stats.New++
             Write-Log "新增: $rel" 'Green'
-            if (-not $DryRun) {
+            if (-not $script:PreviewMode) {
                 New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
                 Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
             }
         }
     }
 
-    if ($DryRun) {
-        Write-Log ("[试运行] 将覆盖 {0} 个文件，新增 {1} 个文件，{2} 个文件无变化，排除 {3} 个（未做任何实际修改）" -f $stats.Overwrite, $stats.New, $stats.Same, $stats.Skipped) 'Magenta'
+    # 镜像模式：上次同步有、这次上游已经没有的文件，本地也删掉（仍然先进备份）
+    if ($o.MirrorMode -and (Test-Path -LiteralPath $manifestPath)) {
+        $old = @()
+        try { $old = @(Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { $old = @() }
+        $nowSet = @{}
+        foreach ($m in $currentManifest) { $nowSet[$m] = $true }
+        foreach ($relSlash in $old) {
+            if (-not $relSlash) { continue }
+            if ($nowSet.ContainsKey($relSlash)) { continue }
+            $rel = ([string]$relSlash).Replace('/', '\')
+            if (Test-Excluded $rel) { continue }
+            $dst = Join-Path $Root $rel
+            if (-not (Test-Path -LiteralPath $dst)) { continue }
+            $stats.Deleted++
+            Write-Log "删除(上游已移除): $rel" 'DarkRed'
+            if (-not $script:PreviewMode) {
+                $bd = & $ensureBackup
+                $bk = Join-Path $bd $rel
+                New-Item -ItemType Directory -Path (Split-Path $bk -Parent) -Force | Out-Null
+                Copy-Item -LiteralPath $dst -Destination $bk -Force
+                Remove-Item -LiteralPath $dst -Force
+            }
+        }
+    }
+
+    $summary = "覆盖 {0} 个，新增 {1} 个，无变化 {2} 个，排除 {3} 个" -f $stats.Overwrite, $stats.New, $stats.Same, $stats.Skipped
+    if ($stats.Oversize -gt 0) { $summary += "，超大跳过 $($stats.Oversize) 个" }
+    if ($stats.Deleted -gt 0) { $summary += "，删除 $($stats.Deleted) 个" }
+
+    if ($script:PreviewMode) {
+        Write-Log ('[试运行] ' + $summary + '（未做任何实际修改）') 'Magenta'
     } else {
-        Write-Log ("同步完成：覆盖 {0} 个，新增 {1} 个，无变化 {2} 个，排除 {3} 个" -f $stats.Overwrite, $stats.New, $stats.Same, $stats.Skipped) 'Cyan'
-        if ($backupDir) { Write-Log "旧文件已备份到: $backupDir" 'Cyan' }
+        Write-Log ('同步完成：' + $summary) 'Cyan'
+        if ($script:backupDir) { Write-Log "旧文件已备份到: $($script:backupDir)" 'Cyan' }
         if (Test-Path -LiteralPath $BackupRoot) {
             Get-ChildItem -LiteralPath $BackupRoot -Directory | Sort-Object Name -Descending |
-                Select-Object -Skip 10 | Remove-Item -Recurse -Force
+                Select-Object -Skip 10 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
         }
+        # 记录本次上游的文件清单，供下一次镜像模式判断"哪些文件被上游删掉了"
+        try { $currentManifest | ConvertTo-Json | Set-Content -LiteralPath $manifestPath -Encoding UTF8 } catch {}
+    }
+
+    if ($PreviewJson) {
+        [pscustomobject]@{
+            Overwrite = $stats.Overwrite; New = $stats.New; Same = $stats.Same
+            Skipped = $stats.Skipped; Oversize = $stats.Oversize; Deleted = $stats.Deleted
+        } | ConvertTo-Json -Compress | Write-Output
     }
 }
 
 function Invoke-SyncOnce {
     Resolve-Config -NonInteractive | Out-Null
     Set-RepoHash
+    $script:SyncOpt = Get-SyncOptions
     Write-Log "===== 自动同步启动 ===== 仓库: $script:RepoUrl 间隔: $script:IntervalMinutes 分钟$(if ($DryRun) { ' [试运行模式]' })" 'Cyan'
-    try { Invoke-Sync } catch { Write-Log ('出错: ' + $_.Exception.Message) 'Red' }
+    try {
+        Invoke-Sync
+    } catch {
+        Write-Log ('出错: ' + $_.Exception.Message) 'Red'
+        if ($PreviewJson) { Write-Output '{}' }
+        # 以前异常被吞掉导致退出码永远是 0，托盘据此无法判断失败，这里显式返回非 0
+        exit 1
+    }
 }
 
 # ============================================================================
@@ -288,20 +485,25 @@ function ConvertTo-VersionNum([string]$v) {
 # 只 fetch 不 pull：检查上游是否比本地缓存新
 function Test-UpstreamUpdate {
     $r = @{ Error = ''; Files = @(); Branch = '' }
-    $cache = Join-Path $env:TEMP ('HungerCat-upstream-cache-' + $script:RepoHash)
+    $o = $script:SyncOpt
+    $cache = Get-CacheDir $script:RepoHash
     if (-not (Test-Path -LiteralPath (Join-Path $cache '.git'))) {
         $r.Error = '本地还没有同步缓存，请先同步一次再检测'
         return $r
     }
-    git -C $cache fetch origin --quiet 2>$null
-    if ($LASTEXITCODE -ne 0) { $r.Error = '无法连接 GitHub（fetch 失败，请检查网络）'; return $r }
-    $r.Branch = (& git -C $cache rev-parse --abbrev-ref HEAD).Trim()
-    if ($r.Branch -eq 'HEAD' -or $r.Branch -eq '') { $r.Branch = 'main' }   # 极端情况（detached）
-    $local  = (& git -C $cache rev-parse HEAD).Trim()
-    $remote = (& git -C $cache rev-parse "origin/$($r.Branch)" 2>$null).Trim()
+    Invoke-Git @('fetch', 'origin', '--quiet') $cache 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { $r.Error = '无法连接 GitHub（fetch 失败，请检查网络或代理）'; return $r }
+    if ($o.Branch) {
+        $r.Branch = $o.Branch
+    } else {
+        $r.Branch = (Invoke-Git @('rev-parse', '--abbrev-ref', 'HEAD') $cache).Trim()
+        if ($r.Branch -eq 'HEAD' -or $r.Branch -eq '') { $r.Branch = 'main' }   # 极端情况（detached）
+    }
+    $local  = (Invoke-Git @('rev-parse', 'HEAD') $cache).Trim()
+    $remote = (Invoke-Git @('rev-parse', "origin/$($r.Branch)") $cache 2>$null).Trim()
     if (-not $remote) { $r.Error = "找不到远程分支 origin/$($r.Branch)"; return $r }
     if ($local -eq $remote) { return $r }
-    $r.Files = @(& git -C $cache diff --name-only $local $remote 2>$null | Where-Object { $_ -ne '' })
+    $r.Files = @(Invoke-Git @('diff', '--name-only', $local, $remote) $cache 2>$null | Where-Object { $_ -ne '' })
     return $r
 }
 
@@ -343,6 +545,7 @@ function Test-ToolUpdate {
 function Invoke-CheckUpdate {
     Resolve-Config -NonInteractive | Out-Null
     Set-RepoHash
+    $script:SyncOpt = Get-SyncOptions
     Write-Host ''
     Write-Host ('本工具版本：' + $ToolVersion) -ForegroundColor DarkGray
 
@@ -490,8 +693,17 @@ function Show-Status {
     Write-Host ('开机自启: ' + $(if (Test-Autostart) { '已设置' } else { '未设置' }))
     Write-Host ('仓库地址: ' + $(try { (Read-Config).RepoUrl } catch { '未配置' }))
     Write-Host ('同步间隔: ' + (Get-IntervalMinutes) + ' 分钟')
+    $o = Get-SyncOptions
+    Write-Host ('分支: ' + $(if ($o.Branch) { $o.Branch } else { '（默认）' }) +
+        '    镜像: ' + $(if ($o.Mirror) { $o.Mirror } else { '（无）' }) +
+        '    代理: ' + $(if ($o.Proxy) { $o.Proxy } else { '（无）' }))
+    Write-Host ('Token: ' + $(if ($o.Token) { '已配置' } else { '未配置' }) +
+        '    镜像模式: ' + $(if ($o.MirrorMode) { '开' } else { '关' }) +
+        '    同步前确认: ' + $(if ($o.ConfirmBeforeSync) { '开' } else { '关' }))
     $ex = Get-Excludes
     Write-Host ('排除规则: ' + $(if ($ex.Count -gt 0) { ($ex -join ', ') } else { '（无）' }))
+    if ($o.Include.Count -gt 0) { Write-Host ('只同步子路径: ' + ($o.Include -join ', ')) }
+    if ($o.MaxFileSizeMB -gt 0) { Write-Host ('单文件上限: ' + $o.MaxFileSizeMB + ' MB') }
     if (Test-Path -LiteralPath $LogFile) {
         Write-Host '最近日志:'
         Get-Content -LiteralPath $LogFile -Tail 3 | ForEach-Object { Write-Host "  $_" }
@@ -503,6 +715,7 @@ function Install-Autostart {
         Write-Host '首次使用，先完成设置（会立即同步一次）...' -ForegroundColor Cyan
         Resolve-Config | Out-Null
         Set-RepoHash
+        $script:SyncOpt = Get-SyncOptions
         Write-Log "===== 自动同步启动 ===== 仓库: $script:RepoUrl 间隔: $script:IntervalMinutes 分钟" 'Cyan'
         try { Invoke-Sync } catch { Write-Log ('出错: ' + $_.Exception.Message) 'Red' }
         if (-not (Test-Path -LiteralPath $ConfigFile)) { throw '首次设置未完成（未生成配置文件）' }
@@ -608,6 +821,7 @@ if ($Exit) {
 }
 if ($Remove) { Remove-Autostart; return }
 if ($Install) { Install-Autostart; return }
+if ($PreviewJson) { $script:QuietLog = $true; Invoke-SyncOnce; return }
 if ($Once -or $DryRun) { Invoke-SyncOnce; return }
 if ($CheckUpdate) { Invoke-CheckUpdate | Out-Null; return }
 if ($Update) {
@@ -652,6 +866,7 @@ if ($Menu) {
             '4' {
                 Resolve-Config | Out-Null
                 Set-RepoHash
+                $script:SyncOpt = Get-SyncOptions
                 try { Invoke-Sync } catch { Write-Host ('出错: ' + $_.Exception.Message) -ForegroundColor Red }
                 & $pauseBack
             }
@@ -710,11 +925,37 @@ if (-not $created) { return }
 
 Resolve-Config -NonInteractive | Out-Null
 Set-RepoHash
+$script:SyncOpt = Get-SyncOptions
 
 $Interval = $script:IntervalMinutes
 
+# 托盘三态图标：在原始 ico 上叠加彩色角标，不额外引入图片文件（保持 4 件分发）
+function New-StateIcon([System.Drawing.Icon]$Base, [System.Drawing.Color]$Color) {
+    try {
+        $bmp = $Base.ToBitmap()
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $d = [int]($bmp.Width * 0.46); if ($d -lt 6) { $d = 6 }
+        $x = $bmp.Width - $d - 1; $y = $bmp.Height - $d - 1
+        $br = New-Object System.Drawing.SolidBrush($Color)
+        $penW = [float][Math]::Max(1.0, ($bmp.Width / 16.0))
+        $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::White, $penW)
+        $g.FillEllipse($br, $x, $y, $d, $d)
+        $g.DrawEllipse($pen, $x, $y, $d, $d)
+        $g.Dispose(); $br.Dispose(); $pen.Dispose()
+        return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+    } catch { return $Base }
+}
+
+$baseIcon = $null
+try { $baseIcon = New-Object System.Drawing.Icon($IconPath) } catch { $baseIcon = [System.Drawing.SystemIcons]::Application }
+$iconIdle = $baseIcon
+$iconBusy = New-StateIcon $baseIcon ([System.Drawing.Color]::FromArgb(255, 200, 160, 30))
+$iconOk   = New-StateIcon $baseIcon ([System.Drawing.Color]::FromArgb(255, 40, 170, 90))
+$iconFail = New-StateIcon $baseIcon ([System.Drawing.Color]::FromArgb(255, 200, 60, 60))
+
 $notify = New-Object System.Windows.Forms.NotifyIcon
-try { $notify.Icon = New-Object System.Drawing.Icon($IconPath) } catch { $notify.Icon = [System.Drawing.SystemIcons]::Application }
+$notify.Icon = $iconIdle
 $notify.Text = 'InfiniteGithubUpstreamSync'
 $notify.Visible = $true
 
@@ -727,16 +968,55 @@ function Show-Tip([string]$msg) {
     $notify.ShowBalloonTip(4000)
 }
 
+# 跑一次 -PreviewJson，拿到本次将产生多少改动（供"同步前确认"使用）
+function Get-SyncPreview {
+    $tmp = Join-Path $env:TEMP ('ifghus-preview-' + [guid]::NewGuid().ToString('N') + '.json')
+    $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -PreviewJson' -f $PSCommandPath
+    try {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $arg -WindowStyle Hidden -Wait -RedirectStandardOutput $tmp | Out-Null
+        $line = @(Get-Content -LiteralPath $tmp -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*\{' })
+        if ($line.Count -gt 0) { return ($line[-1] | ConvertFrom-Json) }
+    } catch {
+        Write-TrayError ('预览失败: ' + $_.Exception.Message)
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+    return $null
+}
+
 function Start-SyncNow {
     if ($script:syncProc -and -not $script:syncProc.HasExited) {
         Show-Tip '正在同步中，请稍候…'
         return
     }
+    # 用户开启了"同步前确认"：先预演，只有真的有改动才询问
+    if ($script:SyncOpt -and $script:SyncOpt.ConfirmBeforeSync) {
+        $prevIcon = $notify.Icon
+        $notify.Icon = $iconBusy
+        $p = Get-SyncPreview
+        $notify.Icon = $prevIcon
+        if ($p) {
+            $total = [int]$p.Overwrite + [int]$p.New + [int]$p.Deleted
+            if ($total -gt 0) {
+                $txt = '本次同步将覆盖 ' + [int]$p.Overwrite + ' 个、新增 ' + [int]$p.New + ' 个'
+                if ([int]$p.Deleted -gt 0) { $txt += '、删除 ' + [int]$p.Deleted + ' 个' }
+                $txt += " 文件。`n`n确定现在同步吗？"
+                $ans = [System.Windows.Forms.MessageBox]::Show($txt, 'InfiniteGithubUpstreamSync',
+                    [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+                if ($ans -ne 'Yes') { Show-Tip '已取消本次同步。'; return }
+            } else {
+                Show-Tip '上游没有变化，无需同步。'
+                return
+            }
+        }
+    }
     $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Once' -f $PSCommandPath
     try {
         $script:syncProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $arg -WindowStyle Hidden -PassThru
+        $notify.Icon = $iconBusy
         $poll.Enabled = $true
     } catch {
+        $notify.Icon = $iconFail
         Show-Tip ('启动同步失败：' + $_.Exception.Message)
     }
 }
@@ -812,6 +1092,14 @@ $notify.ContextMenuStrip = $ctxMenu
 
 $notify.add_MouseDoubleClick({ Open-LiveLog })
 
+# 失败重试：1 → 5 → 15 分钟退避，成功后清零
+$script:failCount = 0
+$retryTimer = New-Object System.Windows.Forms.Timer
+$retryTimer.add_Tick({
+        $retryTimer.Enabled = $false
+        Start-SyncNow
+    })
+
 $poll = New-Object System.Windows.Forms.Timer
 $poll.Interval = 2000
 $poll.add_Tick({
@@ -820,10 +1108,19 @@ $poll.add_Tick({
             $code = $script:syncProc.ExitCode
             $script:syncProc = $null
             if ($code -eq 0) {
+                $script:failCount = 0
+                $retryTimer.Enabled = $false
+                $notify.Icon = $iconOk
                 $script:nextRun = (Get-Date).AddMinutes($Interval)
                 Show-Tip '同步完成。'
             } else {
-                Show-Tip "同步失败（退出码 $code），右键 → 查看实时日志 了解详情。"
+                $notify.Icon = $iconFail
+                $script:failCount++
+                $idx = [Math]::Min($script:failCount - 1, 2)
+                $mins = @(1, 5, 15)[$idx]
+                $retryTimer.Interval = $mins * 60 * 1000
+                $retryTimer.Enabled = $true
+                Show-Tip ("同步失败（退出码 $code），$mins 分钟后自动重试。右键 → 查看实时日志 了解详情。")
             }
         }
     })

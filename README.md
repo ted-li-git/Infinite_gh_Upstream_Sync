@@ -1,6 +1,6 @@
 # InfiniteGithubUpstreamSync（IfGhUS）
 
-把任意 GitHub 仓库设为「上游」，按设定间隔自动拉取并覆盖同步到本地：**同名文件以远程为准覆盖，远程新增的复制过来，本地独有的文件保留不删**。支持托盘常驻、开机自启、排除规则、GUI 设置与自动更新。
+把任意 GitHub 仓库设为「上游」，按设定间隔自动拉取并覆盖同步到本地：**同名文件以远程为准覆盖，远程新增的复制过来，本地独有的文件保留不删**。支持私有仓库（Token）、代理/镜像加速、指定分支、子目录过滤、镜像模式，以及托盘常驻、开机自启、排除规则、GUI 设置与自动更新。
 
 ---
 
@@ -22,7 +22,7 @@
 | 系统 | Windows 10 / 11 |
 | PowerShell | 5.1（系统自带） |
 | Git | 已安装且在 PATH 中（`git --version` 可验证） |
-| 网络 | 能访问 github.com |
+| 网络 | 能访问 github.com（受限时可配置代理或镜像） |
 | 权限 | 无需管理员（自启写入 HKCU） |
 
 ## 文件说明
@@ -37,6 +37,7 @@
 | `sync-upstream.log` | 同步日志 |
 | `InfiniteGithubUpstreamSync-error.log` | 后台异常日志（正常时不存在） |
 | `.sync-backup\` | 被覆盖文件的自动备份（保留最近 10 次） |
+| `.ifghus-manifest.json` | 上次同步的上游文件清单（镜像模式判断删除用，删掉也无害） |
 
 ## 控制台菜单
 
@@ -67,9 +68,46 @@
 
 双击托盘图标 = 查看实时日志。
 
+图标右下角有状态角标：**黄** = 正在同步，**绿** = 上次同步成功，**红** = 上次同步失败（失败后按 1 → 5 → 15 分钟自动退避重试）。
+
 ## GUI
 
-托盘右键「回到控制台」选 8，或命令行 `.\InfiniteGithubUpstreamSync.ps1 -GUI` 打开。含：仓库地址与间隔设置、排除规则列表（可从资源管理器多选文件）、立即同步、启动/停止托盘、自启开关、实时状态与日志、检测更新 / 更新到最新版。
+托盘右键「回到控制台」选 8，或命令行 `.\InfiniteGithubUpstreamSync.ps1 -Menu` 后选 8 打开。含：仓库地址、Token、分支、代理、镜像、同步间隔设置，排除规则列表（可从资源管理器多选文件），立即同步，启动/停止托盘，自启开关，实时状态与日志，检测更新 / 更新到最新版。
+
+## 高级配置
+
+以下字段写在 `sync-upstream.config.json`，前四项可直接在 GUI 里改：
+
+| 字段 | 作用 | 默认 |
+|---|---|---|
+| `Token` | 私有仓库的 GitHub PAT（公开仓库留空）。通过 `-c http.<url>.extraheader` 临时注入，不会写进 remote 地址 | 空 |
+| `Proxy` | 给 git 用的代理，如 `http://127.0.0.1:7890` | 空 |
+| `Mirror` | clone 用的镜像前缀，如 `https://ghproxy.net/` | 空 |
+| `Branch` | 要同步的分支，留空则用仓库默认分支 | 空 |
+| `IncludePaths` | 只同步这些子路径（数组），如 `["docs","src/assets"]` | 全部 |
+| `MaxFileSizeMB` | 跳过超过该体积的文件，0 表示不限制 | 0 |
+| `MirrorMode` | `true` 时上游已删除的文件也从本地删除（仍先进备份） | `false` |
+| `ConfirmBeforeSync` | `true` 时托盘同步前弹确认框，显示将覆盖/新增/删除多少个文件 | `false` |
+
+示例：
+
+```json
+{
+  "RepoUrl": "https://github.com/user/repo",
+  "IntervalMinutes": 720,
+  "Excludes": ["node_modules", "*.log"],
+  "Token": "",
+  "Proxy": "http://127.0.0.1:7890",
+  "Mirror": "https://ghproxy.net/",
+  "Branch": "main",
+  "IncludePaths": [],
+  "MaxFileSizeMB": 50,
+  "MirrorMode": false,
+  "ConfirmBeforeSync": false
+}
+```
+
+> 缓存目录在 `%LOCALAPPDATA%\InfiniteGithubUpstreamSync\cache\`，按仓库地址区分；旧版放在 `%TEMP%` 的缓存会自动迁移过来。
 
 ## 排除规则
 
@@ -116,6 +154,11 @@
 | 想换仓库或间隔 | 删除 `sync-upstream.config.json`，重新运行菜单 1 |
 | 想彻底卸载 | 菜单 3（停止 + 取消自启），再删除本目录 |
 | 托盘图标不见了 | 点任务栏 `^` 展开隐藏图标 |
+| 私有仓库同步失败 | 在 GUI（或配置里 `Token`）填 GitHub PAT，需具备该仓库的读取权限 |
+| 连不上 GitHub | 配置 `Proxy`，或把 `Mirror` 设为 `https://ghproxy.net/` |
+| 只想同步某个子目录 | 配置 `IncludePaths`，如 `["docs"]` |
+| 上游删了文件但本地还在 | 把 `MirrorMode` 设为 `true`（默认关闭，避免误删本地文件） |
+| 日志越来越大 | 超过 1MB 会自动轮转为 `sync-upstream.log.1`，只保留一份 |
 
 ## License
 
