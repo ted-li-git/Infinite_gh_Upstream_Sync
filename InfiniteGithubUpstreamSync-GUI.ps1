@@ -364,21 +364,21 @@ try {
     $form.Controls.Add($txtToken)
     & $mkLabel '（私有仓库填 GitHub PAT；公开仓库留空）' 12 71 640 | Out-Null
 
-    & $mkLabel '分支：' 12 98 40 | Out-Null
+    & $mkLabel '分支：' 12 98 52 | Out-Null
     $txtBranch = New-Object System.Windows.Forms.TextBox
     $txtBranch.Location = New-Object System.Drawing.Point(55, 95)
     $txtBranch.Size = New-Object System.Drawing.Size(140, 25)
     $txtBranch.Text = [string]$cfgOpt.Branch
     $form.Controls.Add($txtBranch)
 
-    & $mkLabel '代理：' 210 98 40 | Out-Null
+    & $mkLabel '代理：' 210 98 52 | Out-Null
     $txtProxy = New-Object System.Windows.Forms.TextBox
-    $txtProxy.Location = New-Object System.Drawing.Point(255, 95)
-    $txtProxy.Size = New-Object System.Drawing.Size(395, 25)
+    $txtProxy.Location = New-Object System.Drawing.Point(265, 95)
+    $txtProxy.Size = New-Object System.Drawing.Size(385, 25)
     $txtProxy.Text = [string]$cfgOpt.Proxy
     $form.Controls.Add($txtProxy)
 
-    & $mkLabel '镜像：' 12 131 40 | Out-Null
+    & $mkLabel '镜像：' 12 131 52 | Out-Null
     $txtMirror = New-Object System.Windows.Forms.TextBox
     $txtMirror.Location = New-Object System.Drawing.Point(55, 128)
     $txtMirror.Size = New-Object System.Drawing.Size(595, 25)
