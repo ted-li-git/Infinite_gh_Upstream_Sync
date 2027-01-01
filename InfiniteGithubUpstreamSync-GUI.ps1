@@ -54,12 +54,91 @@ function Get-Excludes {
     return @()
 }
 
-function Save-GuiConfig([string]$Repo, [int]$Minutes, [string[]]$Excludes, [string]$Token, [string]$Branch, [string]$Proxy, [string]$Mirror) {
+# ---- 上游仓库列表（与主脚本同一套结构，配置共用） --------------------------
+function Get-RepoHash([string]$Url) {
+    return [System.BitConverter]::ToString(
+        [System.Security.Cryptography.SHA1]::Create().ComputeHash(
+            [System.Text.Encoding]::UTF8.GetBytes(([string]$Url).Trim()))).Replace('-', '').Substring(0, 8)
+}
+
+function ConvertTo-TargetDir([string]$Dir) {
+    $t = ([string]$Dir).Trim().Replace('\', '/')
+    if ($t -match '^[A-Za-z]:(/|$)') { throw "目标子目录必须是相对路径（相对本工具目录）：$Dir" }
+    $segs = @()
+    foreach ($seg in $t.Split('/')) {
+        if ($seg -eq '' -or $seg -eq '.') { continue }
+        if ($seg -eq '..') { throw "目标子目录不合法（不能包含 .. 段）：$Dir" }
+        $segs += $seg
+    }
+    return ($segs -join '/')
+}
+
+function New-RepoEntry([string]$Url, $Src) {
+    $e = [ordered]@{
+        Url = ([string]$Url).Trim()
+        TargetDir = ''
+        Branch = ''
+        Excludes = @()
+        Include = @()
+        MaxFileSizeMB = $null
+        MirrorMode = $null
+        Enabled = $true
+    }
+    if ($Src -and -not ($Src -is [string])) {
+        if ($Src.PSObject.Properties['TargetDir'] -and $Src.TargetDir) { $e.TargetDir = ConvertTo-TargetDir $Src.TargetDir }
+        if ($Src.PSObject.Properties['Branch'] -and $Src.Branch) { $e.Branch = ([string]$Src.Branch).Trim() }
+        if ($Src.PSObject.Properties['Excludes'] -and $Src.Excludes) {
+            $e.Excludes = @($Src.Excludes | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() -ne '' })
+        }
+        if ($Src.PSObject.Properties['IncludePaths'] -and $Src.IncludePaths) {
+            $e.Include = @($Src.IncludePaths | ForEach-Object { ([string]$_).Replace('\', '/').Trim('/') } | Where-Object { $_ -ne '' })
+        }
+        if ($Src.PSObject.Properties['MaxFileSizeMB'] -and $null -ne $Src.MaxFileSizeMB) { $e.MaxFileSizeMB = [int]$Src.MaxFileSizeMB }
+        if ($Src.PSObject.Properties['MirrorMode'] -and $null -ne $Src.MirrorMode) { $e.MirrorMode = [bool]$Src.MirrorMode }
+        if ($Src.PSObject.Properties['Enabled'] -and $null -ne $Src.Enabled) { $e.Enabled = [bool]$Src.Enabled }
+    }
+    return $e
+}
+
+# 与主脚本一致：有 Repos 用 Repos，没有则把旧的单个 RepoUrl 当成一条
+function Get-Upstreams {
+    $list = New-Object System.Collections.Generic.List[object]
+    $c = Read-Config
+    if ($c -and $c.PSObject.Properties['Repos'] -and $c.Repos) {
+        foreach ($r in @($c.Repos)) {
+            if ($r -is [string]) { $e = New-RepoEntry ([string]$r) $null }
+            else { $e = New-RepoEntry ([string]$r.Url) $r }
+            if ($e.Url) { $list.Add($e) }
+        }
+    } elseif ($c -and $c.PSObject.Properties['RepoUrl'] -and $c.RepoUrl) {
+        $list.Add((New-RepoEntry ([string]$c.RepoUrl) $null))
+    }
+    return , $list
+}
+
+function ConvertTo-RepoConfigArray($Repos) {
+    $arr = @()
+    foreach ($r in $Repos) {
+        $o = [ordered]@{ Url = $r.Url }
+        if ($r.TargetDir) { $o['TargetDir'] = $r.TargetDir }
+        if ($r.Branch) { $o['Branch'] = $r.Branch }
+        if (@($r.Excludes).Count -gt 0) { $o['Excludes'] = @($r.Excludes) }
+        if (@($r.Include).Count -gt 0) { $o['IncludePaths'] = @($r.Include) }
+        if ($null -ne $r.MaxFileSizeMB) { $o['MaxFileSizeMB'] = [int]$r.MaxFileSizeMB }
+        if ($null -ne $r.MirrorMode) { $o['MirrorMode'] = [bool]$r.MirrorMode }
+        if (-not $r.Enabled) { $o['Enabled'] = $false }
+        $arr += $o
+    }
+    return , $arr
+}
+
+function Save-GuiConfig($Repos, [int]$Minutes, [string[]]$Excludes, [string]$Token, [string]$Branch, [string]$Proxy, [string]$Mirror) {
     # 先读出已有配置再合并，IncludePaths/MaxFileSizeMB/MirrorMode 等高级字段才不会被冲掉
-    $merged = @{}
+    $merged = [ordered]@{}
     $old = Read-Config
     if ($old) { foreach ($p in $old.PSObject.Properties) { $merged[$p.Name] = $p.Value } }
-    $merged['RepoUrl'] = $Repo
+    if ($merged.Contains('RepoUrl')) { $merged.Remove('RepoUrl') }
+    $merged['Repos'] = (ConvertTo-RepoConfigArray $Repos)
     $merged['IntervalMinutes'] = $Minutes
     $merged['Excludes'] = @($Excludes)
     $merged['Token'] = $Token
@@ -68,7 +147,7 @@ function Save-GuiConfig([string]$Repo, [int]$Minutes, [string[]]$Excludes, [stri
     $m = $Mirror.Trim()
     if ($m) { $m = $m.TrimEnd('/') + '/' }
     $merged['Mirror'] = $m
-    $merged | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
+    $merged | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
 }
 
 # 读取 GUI 需要展示的高级选项（与主脚本 Get-SyncOptions 同一份配置）
@@ -114,10 +193,8 @@ function ConvertTo-VersionNum([string]$v) {
 }
 
 # 缓存目录按仓库地址区分（与主脚本同一算法、同一位置，共用同一份缓存）
-function Get-CacheDir([string]$RepoUrl) {
-    $h = [System.BitConverter]::ToString(
-        [System.Security.Cryptography.SHA1]::Create().ComputeHash(
-            [System.Text.Encoding]::UTF8.GetBytes($RepoUrl))).Replace('-', '').Substring(0, 8)
+function Get-CacheDir([string]$RepoHash) {
+    $h = $RepoHash
     $base = Join-Path $env:LOCALAPPDATA 'InfiniteGithubUpstreamSync\cache'
     if (-not (Test-Path -LiteralPath $base)) { New-Item -ItemType Directory -Path $base -Force | Out-Null }
     $dir = Join-Path $base ('upstream-' + $h)
@@ -130,18 +207,21 @@ function Get-CacheDir([string]$RepoUrl) {
     return $dir
 }
 
-function Test-UpstreamUpdate([string]$RepoUrl) {
+# 检测某个上游是否有新提交（分支取该仓库自己的配置，缺省用全局分支）
+function Test-UpstreamUpdate([string]$RepoUrl, [string]$RepoBranch) {
     $r = @{ Error = ''; Files = @(); Branch = '' }
     $o = Get-GuiOptions
-    $cache = Get-CacheDir $RepoUrl
+    $cache = Get-CacheDir (Get-RepoHash $RepoUrl)
     if (-not (Test-Path -LiteralPath (Join-Path $cache '.git'))) {
         $r.Error = '本地还没有同步缓存，请先同步一次再检测'
         return $r
     }
     Invoke-GitGui @('fetch', 'origin', '--quiet') $cache 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0) { $r.Error = '无法连接 GitHub（fetch 失败，请检查网络或代理）'; return $r }
-    if ($o.Branch) {
-        $r.Branch = $o.Branch
+    $br = $RepoBranch
+    if (-not $br) { $br = $o.Branch }
+    if ($br) {
+        $r.Branch = $br
     } else {
         $r.Branch = (Invoke-GitGui @('rev-parse', '--abbrev-ref', 'HEAD') $cache).Trim()
         if ($r.Branch -eq 'HEAD' -or $r.Branch -eq '') { $r.Branch = 'main' }
@@ -330,7 +410,7 @@ try {
     $cfg = Read-Config
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'InfiniteGithubUpstreamSync'
-    $form.ClientSize = New-Object System.Drawing.Size(664, 840)
+    $form.ClientSize = New-Object System.Drawing.Size(664, 945)
     $form.StartPosition = 'CenterScreen'
     $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
     try { $form.Icon = New-Object System.Drawing.Icon($IconPath) } catch {}
@@ -346,69 +426,170 @@ try {
         $b.Size = New-Object System.Drawing.Size($w, $h)
         $form.Controls.Add($b); return $b }
 
-    # ---- 设置区 ----
-    & $mkLabel '仓库地址：' 12 15 88 | Out-Null
+    # ---- 上游仓库列表（可多个，各自指定目标子目录） ----
+    & $mkLabel '上游仓库（可添加多个，每个仓库同步到自己的子目录；留空 = 本工具目录）：' 12 12 640 | Out-Null
+    $lstRepo = New-Object System.Windows.Forms.ListBox
+    $lstRepo.Location = New-Object System.Drawing.Point(12, 33)
+    $lstRepo.Size = New-Object System.Drawing.Size(640, 84)
+    $lstRepo.IntegralHeight = $false
+    $form.Controls.Add($lstRepo)
+
+    & $mkLabel '仓库地址：' 12 130 88 | Out-Null
     $txtRepo = New-Object System.Windows.Forms.TextBox
-    $txtRepo.Location = New-Object System.Drawing.Point(100, 12)
+    $txtRepo.Location = New-Object System.Drawing.Point(100, 127)
     $txtRepo.Size = New-Object System.Drawing.Size(550, 25)
-    $txtRepo.Text = $(if ($cfg -and $cfg.RepoUrl) { $cfg.RepoUrl } else { '' })
     $form.Controls.Add($txtRepo)
 
+    & $mkLabel '目标子目录：' 12 161 88 | Out-Null
+    $txtTarget = New-Object System.Windows.Forms.TextBox
+    $txtTarget.Location = New-Object System.Drawing.Point(100, 158)
+    $txtTarget.Size = New-Object System.Drawing.Size(230, 25)
+    $form.Controls.Add($txtTarget)
+    & $mkLabel '（如 docs/repo-a，留空 = 根目录）' 338 161 170 | Out-Null
+    & $mkLabel '分支：' 508 161 40 | Out-Null
+    $txtRepoBranch = New-Object System.Windows.Forms.TextBox
+    $txtRepoBranch.Location = New-Object System.Drawing.Point(548, 158)
+    $txtRepoBranch.Size = New-Object System.Drawing.Size(102, 25)
+    $form.Controls.Add($txtRepoBranch)
+
+    $btnRepoAdd = & $mkButton '添加到列表' 12 190 104 27
+    $btnRepoUpd = & $mkButton '更新选中' 124 190 104 27
+    $btnRepoDel = & $mkButton '删除选中' 236 190 104 27
+    $lblRepoMsg = & $mkLabel '' 350 195 302
+
     $cfgOpt = Get-GuiOptions
-    & $mkLabel 'Token：' 12 48 88 | Out-Null
+    & $mkLabel 'Token：' 12 232 88 | Out-Null
     $txtToken = New-Object System.Windows.Forms.TextBox
-    $txtToken.Location = New-Object System.Drawing.Point(100, 45)
+    $txtToken.Location = New-Object System.Drawing.Point(100, 229)
     $txtToken.Size = New-Object System.Drawing.Size(550, 25)
     $txtToken.UseSystemPasswordChar = $true
     $txtToken.Text = [string]$cfgOpt.Token
     $form.Controls.Add($txtToken)
-    & $mkLabel '（私有仓库填 GitHub PAT；公开仓库留空）' 12 71 640 | Out-Null
+    & $mkLabel '（私有仓库填 GitHub PAT，对所有上游生效；公开仓库留空）' 12 254 640 | Out-Null
 
-    & $mkLabel '分支：' 12 98 52 | Out-Null
+    & $mkLabel '默认分支：' 12 282 88 | Out-Null
     $txtBranch = New-Object System.Windows.Forms.TextBox
-    $txtBranch.Location = New-Object System.Drawing.Point(55, 95)
-    $txtBranch.Size = New-Object System.Drawing.Size(140, 25)
+    $txtBranch.Location = New-Object System.Drawing.Point(100, 279)
+    $txtBranch.Size = New-Object System.Drawing.Size(150, 25)
     $txtBranch.Text = [string]$cfgOpt.Branch
     $form.Controls.Add($txtBranch)
+    & $mkLabel '（没有单独配分支的仓库用它兜底；留空 = 仓库默认分支）' 260 282 392 | Out-Null
 
-    & $mkLabel '代理：' 210 98 52 | Out-Null
+    & $mkLabel '代理：' 12 312 88 | Out-Null
     $txtProxy = New-Object System.Windows.Forms.TextBox
-    $txtProxy.Location = New-Object System.Drawing.Point(265, 95)
-    $txtProxy.Size = New-Object System.Drawing.Size(385, 25)
+    $txtProxy.Location = New-Object System.Drawing.Point(100, 309)
+    $txtProxy.Size = New-Object System.Drawing.Size(550, 25)
     $txtProxy.Text = [string]$cfgOpt.Proxy
     $form.Controls.Add($txtProxy)
 
-    & $mkLabel '镜像：' 12 131 52 | Out-Null
+    & $mkLabel '镜像：' 12 342 88 | Out-Null
     $txtMirror = New-Object System.Windows.Forms.TextBox
-    $txtMirror.Location = New-Object System.Drawing.Point(55, 128)
-    $txtMirror.Size = New-Object System.Drawing.Size(595, 25)
+    $txtMirror.Location = New-Object System.Drawing.Point(100, 339)
+    $txtMirror.Size = New-Object System.Drawing.Size(550, 25)
     $txtMirror.Text = [string]$cfgOpt.Mirror
     $form.Controls.Add($txtMirror)
-    & $mkLabel '（如 https://ghproxy.net/ ；留空则直连）' 12 154 640 | Out-Null
+    & $mkLabel '（如 https://ghproxy.net/ ；留空则直连）' 12 364 640 | Out-Null
 
-    & $mkLabel '同步间隔（分钟）：' 12 182 130 | Out-Null
+    & $mkLabel '同步间隔（分钟）：' 12 392 130 | Out-Null
     $numInt = New-Object System.Windows.Forms.NumericUpDown
-    $numInt.Location = New-Object System.Drawing.Point(145, 179)
+    $numInt.Location = New-Object System.Drawing.Point(145, 389)
     $numInt.Size = New-Object System.Drawing.Size(90, 25)
     $numInt.Minimum = 1; $numInt.Maximum = 100000
     $numInt.Value = [Math]::Max(1, (Get-IntervalMinutes))
     $form.Controls.Add($numInt)
 
-    & $mkLabel '排除规则（点“浏览文件…”从资源管理器选择；也可直接输入通配规则，如 *.log、node_modules）：' 12 210 640 | Out-Null
+    & $mkLabel '全局排除规则（所有上游生效；点“浏览文件…”从资源管理器选择，也可直接输入子目录内通配规则）：' 12 420 640 | Out-Null
     $lstEx = New-Object System.Windows.Forms.ListBox
-    $lstEx.Location = New-Object System.Drawing.Point(12, 233)
-    $lstEx.Size = New-Object System.Drawing.Size(530, 95)
+    $lstEx.Location = New-Object System.Drawing.Point(12, 443)
+    $lstEx.Size = New-Object System.Drawing.Size(530, 80)
     $lstEx.SelectionMode = 'MultiExtended'
     Get-Excludes | ForEach-Object { [void]$lstEx.Items.Add($_) }
     $form.Controls.Add($lstEx)
 
     $txtPat = New-Object System.Windows.Forms.TextBox
-    $txtPat.Location = New-Object System.Drawing.Point(12, 334)
+    $txtPat.Location = New-Object System.Drawing.Point(12, 531)
     $txtPat.Size = New-Object System.Drawing.Size(268, 25)
     $form.Controls.Add($txtPat)
-    $btnAddEx = & $mkButton '添加输入' 288 332 88 27
-    $btnPick  = & $mkButton '浏览文件…' 384 332 118 27
-    $btnDelEx = & $mkButton '删除所选' 510 332 140 27
+    $btnAddEx = & $mkButton '添加输入' 288 529 88 27
+    $btnPick  = & $mkButton '浏览文件…' 384 529 118 27
+    $btnDelEx = & $mkButton '删除所选' 510 529 140 27
+
+    # ---- 上游仓库列表状态与操作 ----
+    $script:guiRepos = Get-Upstreams
+
+    $fmtRepo = { param($r)
+        $line = $r.Url + '  →  ' + $(if ($r.TargetDir) { $r.TargetDir } else { '根目录' })
+        if ($r.Branch) { $line += '（分支 ' + $r.Branch + '）' }
+        if (-not $r.Enabled) { $line += ' [已停用]' }
+        return $line }
+
+    $fillRepoList = {
+        $sel = $lstRepo.SelectedIndex
+        $lstRepo.BeginUpdate()
+        $lstRepo.Items.Clear()
+        foreach ($r in $script:guiRepos) { [void]$lstRepo.Items.Add((& $fmtRepo $r)) }
+        $lstRepo.EndUpdate()
+        if ($sel -ge 0 -and $sel -lt $lstRepo.Items.Count) { $lstRepo.SelectedIndex = $sel }
+        $lblRepoMsg.Text = '共 ' + $script:guiRepos.Count + ' 个上游仓库（改动后记得点『保存配置』）'
+    }
+
+    # 把输入框读成一条仓库记录（地址与目标子目录都会校验）
+    $readRepoInputs = {
+        $url = $txtRepo.Text.Trim()
+        if (-not (Test-RepoUrl $url)) { throw '仓库地址格式不正确，应形如 https://github.com/用户名/仓库名' }
+        $src = New-Object psobject -Property @{
+            TargetDir = (ConvertTo-TargetDir $txtTarget.Text)
+            Branch    = $txtRepoBranch.Text.Trim()
+        }
+        return (New-RepoEntry $url $src)
+    }
+
+    $lstRepo.add_SelectedIndexChanged({
+            $i = $lstRepo.SelectedIndex
+            if ($i -lt 0 -or $i -ge $script:guiRepos.Count) { return }
+            $r = $script:guiRepos[$i]
+            $txtRepo.Text = $r.Url
+            $txtTarget.Text = $r.TargetDir
+            $txtRepoBranch.Text = $r.Branch
+        })
+
+    $btnRepoAdd.add_Click({
+            try { $e = & $readRepoInputs } catch { Show-GuiMessage $_.Exception.Message; return }
+            foreach ($r in $script:guiRepos) {
+                if ($r.Url -eq $e.Url) { Show-GuiMessage '这个仓库已经在列表里了；要改目标子目录请选中它后点『更新选中』'; return }
+            }
+            $script:guiRepos.Add($e)
+            $txtRepo.Text = ''; $txtTarget.Text = ''; $txtRepoBranch.Text = ''
+            & $fillRepoList
+            $lstRepo.SelectedIndex = $script:guiRepos.Count - 1
+        })
+
+    $btnRepoUpd.add_Click({
+            $i = $lstRepo.SelectedIndex
+            if ($i -lt 0 -or $i -ge $script:guiRepos.Count) { Show-GuiMessage '请先在列表里选中要修改的仓库'; return }
+            try { $e = & $readRepoInputs } catch { Show-GuiMessage $_.Exception.Message; return }
+            # 保留该仓库原有的其它高级项（专属排除规则 / IncludePaths / 镜像模式等）
+            $old = $script:guiRepos[$i]
+            $e.Excludes = @($old.Excludes)
+            $e.Include = @($old.Include)
+            $e.MaxFileSizeMB = $old.MaxFileSizeMB
+            $e.MirrorMode = $old.MirrorMode
+            $e.Enabled = $old.Enabled
+            $script:guiRepos[$i] = $e
+            & $fillRepoList
+        })
+
+    $btnRepoDel.add_Click({
+            $i = $lstRepo.SelectedIndex
+            if ($i -lt 0 -or $i -ge $script:guiRepos.Count) { Show-GuiMessage '请先在列表里选中要删除的仓库'; return }
+            $keep = New-Object System.Collections.Generic.List[object]
+            for ($k = 0; $k -lt $script:guiRepos.Count; $k++) { if ($k -ne $i) { $keep.Add($script:guiRepos[$k]) } }
+            $script:guiRepos = $keep
+            $txtRepo.Text = ''; $txtTarget.Text = ''; $txtRepoBranch.Text = ''
+            & $fillRepoList
+        })
+
+    & $fillRepoList
 
     # 把绝对路径转成相对同步目录的路径；不在同步目录内则返回 $null
     $toRel = {
@@ -449,38 +630,38 @@ try {
             foreach ($s in $sel) { $lstEx.Items.Remove($s) }
         })
 
-    $btnSave = & $mkButton '保存配置' 12 372 150 32
-    $lblCfgMsg = & $mkLabel '' 170 378 480
+    $btnSave = & $mkButton '保存配置' 12 566 150 32
+    $lblCfgMsg = & $mkLabel '' 170 572 480
 
     # ---- 更新（更新源内置，不提供修改入口） ----
-    $btnCheck = & $mkButton '检测更新' 12 410 110 28
-    $btnUpdate = & $mkButton '更新到最新版' 130 410 120 28
-    & $mkLabel ("当前版本 $ToolVersion") 262 415 390 | Out-Null
+    $btnCheck = & $mkButton '检测更新' 12 604 110 28
+    $btnUpdate = & $mkButton '更新到最新版' 130 604 120 28
+    & $mkLabel ("当前版本 $ToolVersion") 262 609 390 | Out-Null
 
     # ---- 控制区 ----
-    $btnSync  = & $mkButton '立即同步一次' 12 450 130 34
-    $btnStart = & $mkButton '启动托盘 + 开机自启' 150 450 165 34
-    $btnStop  = & $mkButton '停止托盘 + 取消自启' 323 450 170 34
-    $btnExit  = & $mkButton '退出托盘' 501 450 100 34
+    $btnSync  = & $mkButton '立即同步一次' 12 644 130 34
+    $btnStart = & $mkButton '启动托盘 + 开机自启' 150 644 165 34
+    $btnStop  = & $mkButton '停止托盘 + 取消自启' 323 644 170 34
+    $btnExit  = & $mkButton '退出托盘' 501 644 100 34
 
     $chkAuto = New-Object System.Windows.Forms.CheckBox
     $chkAuto.Text = '开机自启'
-    $chkAuto.Location = New-Object System.Drawing.Point(12, 494)
+    $chkAuto.Location = New-Object System.Drawing.Point(12, 688)
     $chkAuto.Size = New-Object System.Drawing.Size(90, 24)
     $chkAuto.Checked = (Test-Autostart)
     $form.Controls.Add($chkAuto)
-    $btnConsole = & $mkButton '打开控制台' 110 490 110 28
+    $btnConsole = & $mkButton '打开控制台' 110 684 110 28
     $btnConsole.add_Click({
             $bat = Join-Path $Root '双击启动同步.bat'
             if (Test-Path -LiteralPath $bat) { Start-Process -FilePath 'cmd.exe' -ArgumentList ('/c ""{0}""' -f $bat) }
         })
-    $lblStatus = & $mkLabel '' 230 494 420
+    $lblStatus = & $mkLabel '' 230 688 420
 
     # ---- 日志区（自动刷新） ----
-    & $mkLabel '同步日志（自动刷新）：' 12 528 300 | Out-Null
+    & $mkLabel '同步日志（自动刷新）：' 12 718 300 | Out-Null
     $txtLog = New-Object System.Windows.Forms.TextBox
-    $txtLog.Location = New-Object System.Drawing.Point(12, 551)
-    $txtLog.Size = New-Object System.Drawing.Size(640, 275)
+    $txtLog.Location = New-Object System.Drawing.Point(12, 741)
+    $txtLog.Size = New-Object System.Drawing.Size(640, 190)
     $txtLog.Multiline = $true
     $txtLog.ReadOnly = $true
     $txtLog.ScrollBars = 'Vertical'
@@ -509,31 +690,45 @@ try {
         if ($chkAuto.Checked -ne (Test-Autostart)) { $chkAuto.Checked = (Test-Autostart) }
     }
 
+    # 保存配置：上游仓库列表 + 全局选项
     $btnSave.add_Click({
-            if (-not (Test-RepoUrl $txtRepo.Text)) {
-                Show-GuiMessage '仓库地址格式不正确，应形如 https://github.com/用户名/仓库名'
+            if ($script:guiRepos.Count -eq 0) {
+                Show-GuiMessage '请至少添加一个上游仓库（填写仓库地址后点『添加到列表』）'
                 return
             }
-            Save-GuiConfig $txtRepo.Text.Trim() ([int]$numInt.Value) ([string[]]@($lstEx.Items | ForEach-Object { [string]$_ })) $txtToken.Text.Trim() $txtBranch.Text.Trim() $txtProxy.Text.Trim() $txtMirror.Text.Trim()
+            foreach ($r in $script:guiRepos) {
+                if (-not (Test-RepoUrl $r.Url)) {
+                    Show-GuiMessage ("仓库地址格式不正确：" + $r.Url + "`n应形如 https://github.com/用户名/仓库名")
+                    return
+                }
+            }
+            Save-GuiConfig $script:guiRepos ([int]$numInt.Value) ([string[]]@($lstEx.Items | ForEach-Object { [string]$_ })) $txtToken.Text.Trim() $txtBranch.Text.Trim() $txtProxy.Text.Trim() $txtMirror.Text.Trim()
             $lblCfgMsg.ForeColor = [System.Drawing.Color]::Green
             $lblCfgMsg.Text = '已保存 ' + (Get-Date -Format 'HH:mm:ss') + '（托盘的定时同步会在重启托盘后生效）'
+            & $fillRepoList
         })
 
-    # 检测更新：上游是否有新提交 + 本工具是否有新版本
+    # 检测更新：逐个上游检查是否有新提交 + 本工具是否有新版本
     $btnCheck.add_Click({
             $btnCheck.Enabled = $false
             $oldText = $btnCheck.Text
             $btnCheck.Text = '检测中…'
             try {
                 & $refreshStatus
-                $dup = Test-UpstreamUpdate $txtRepo.Text.Trim()
-                if ($dup.Error) { $uText = $dup.Error }
-                elseif ($dup.Files.Count -eq 0) { $uText = '已是最新，没有新提交' }
-                else {
-                    $uText = "有 $($dup.Files.Count) 个文件将变化（分支 $($dup.Branch)）"
-                    $dup.Files | Select-Object -First 10 | ForEach-Object { $uText += "`n    $_" }
-                    if ($dup.Files.Count -gt 10) { $uText += "`n    ……其余 $($dup.Files.Count - 10) 个" }
+                $uLines = @()
+                foreach ($r in $script:guiRepos) {
+                    $who = '[' + $(if ($r.TargetDir) { $r.TargetDir } else { '根目录' }) + '] ' + $r.Url + '：'
+                    $dup = Test-UpstreamUpdate $r.Url $r.Branch
+                    if ($dup.Error) { $uLines += $who + $dup.Error }
+                    elseif ($dup.Files.Count -eq 0) { $uLines += $who + '已是最新，没有新提交' }
+                    else {
+                        $one = $who + "有 $($dup.Files.Count) 个文件将变化（分支 $($dup.Branch)）"
+                        $dup.Files | Select-Object -First 6 | ForEach-Object { $one += "`n      $_" }
+                        if ($dup.Files.Count -gt 6) { $one += "`n      ……其余 $($dup.Files.Count - 6) 个" }
+                        $uLines += $one
+                    }
                 }
+                $uText = $(if ($uLines.Count -eq 0) { '还没有配置上游仓库' } else { $uLines -join "`n" })
 
                 $dt = Test-ToolUpdate
                 if ($dt.Error) { $tText = $dt.Error }
@@ -604,8 +799,8 @@ try {
     $btnStart.add_Click({
             try {
                 if (-not (Test-Path -LiteralPath $ConfigFile)) {
-                    if (-not (Test-RepoUrl $txtRepo.Text)) { Show-GuiMessage '请先填写正确的仓库地址并保存配置'; return }
-                    Save-GuiConfig $txtRepo.Text.Trim() ([int]$numInt.Value) ([string[]]@($lstEx.Items | ForEach-Object { [string]$_ })) $txtToken.Text.Trim() $txtBranch.Text.Trim() $txtProxy.Text.Trim() $txtMirror.Text.Trim()
+                    if ($script:guiRepos.Count -eq 0) { Show-GuiMessage '请先添加上游仓库并保存配置'; return }
+                    Save-GuiConfig $script:guiRepos ([int]$numInt.Value) ([string[]]@($lstEx.Items | ForEach-Object { [string]$_ })) $txtToken.Text.Trim() $txtBranch.Text.Trim() $txtProxy.Text.Trim() $txtMirror.Text.Trim()
                 }
                 Install-Autostart
             } catch { Show-GuiMessage $_.Exception.Message }
